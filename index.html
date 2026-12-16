@@ -111,7 +111,7 @@ const LEVELQ={
 const KEY='tri-coach-v1';
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fresh=()=>({cfg:null,avail:{},weeks:{},marks:{},strava:{},acts:[]});
+const fresh=()=>({cfg:null,avail:{},weeks:{},marks:{},garmin:{},acts:[]});
 let S;try{S=Object.assign(fresh(),JSON.parse(localStorage.getItem(KEY))||{})}catch(e){S=fresh()}
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
 let ui={tab:'week',wk:null,open:null,pick:null,form:null,toast:null,busy:false};
@@ -149,7 +149,7 @@ function allocate(n){const o=sportOrder(),out=[];for(let i=0;i<Math.min(n,6);i++
 function outline(k){const m=meta(),al=allocate(S.cfg.days),r={};
  for(const sp of SPORTS){const c=al.filter(x=>x===sp).length;r[sp]=c?planned(sp,k,m)*(c===1?.65:1):0}return r}
 
-/* ---------- Strava matching and progress ---------- */
+/* ---------- activity matching and progress ---------- */
 function matchWeek(wk){const w=S.weeks[wk],end=add(wk,6),acts=S.acts.filter(a=>a.date>=wk&&a.date<=end),used=new Set(),by={};
  if(w){for(const s of w.sessions){const a=acts.find(a=>!used.has(a.id)&&a.sport===s.sport&&a.date===s.date);if(a){used.add(a.id);by[s.id]=a}}
   for(const s of w.sessions){if(by[s.id]||S.marks[s.id]==='skip')continue;const a=acts.find(a=>!used.has(a.id)&&a.sport===s.sport);if(a){used.add(a.id);by[s.id]=a}}}
@@ -266,28 +266,22 @@ function genWeek(wk,days){const m=meta(),k=diff(wk,m.start)/7,ph=phase(k,m),rec=
  S.avail[wk]=[...days].sort((a,b)=>a-b);S.weeks[wk]={sessions:out,notes,phase:ph,rec};save()}
 function replan(){const t=mon(today());for(const wk of Object.keys(S.weeks)){if(wk>=t&&diff(wk,S.cfg.start)>=0&&wk<=meta().raceWk)genWeek(wk,S.avail[wk]||[]);else if(wk>meta().raceWk){delete S.weeks[wk];delete S.avail[wk]}}save()}
 
-/* ---------- Strava ---------- */
-const redirectUri=()=>location.origin+location.pathname;
-function mapSport(t){if(/weight|strength|workout|crossfit/i.test(t))return'strength';if(/swim/i.test(t))return'swim';if(/ride/i.test(t)&&!/hand/i.test(t))return'bike';if(/run/i.test(t))return'run';return null}
-async function tokenCall(params){const st=S.strava,body=new URLSearchParams({client_id:st.clientId,client_secret:st.clientSecret,...params});let err;
- for(const u of['https://www.strava.com/oauth/token','https://www.strava.com/api/v3/oauth/token']){try{const r=await fetch(u,{method:'POST',body});const j=await r.json();
-   if(!r.ok)throw new Error(j.message||('Strava said '+r.status));Object.assign(st,{access:j.access_token,refresh:j.refresh_token,exp:j.expires_at});if(j.athlete)st.athlete=j.athlete.firstname;save();return}catch(e){err=e;if(!(e instanceof TypeError))break}}
- throw err}
-async function accessToken(){const st=S.strava;if(!(st.access&&st.exp>Date.now()/1000+120))await tokenCall({grant_type:'refresh_token',refresh_token:st.refresh});return st.access}
-async function sync(quiet){if(!S.strava.refresh||ui.busy)return;ui.busy=true;render();
- try{const tok=await accessToken(),after=Math.floor(D(add(S.cfg.start,-56)).getTime()/1000),acts=[];
-  for(let pg=1;pg<=4;pg++){const r=await fetch(`https://www.strava.com/api/v3/athlete/activities?after=${after}&per_page=100&page=${pg}`,{headers:{Authorization:'Bearer '+tok}});
-   if(!r.ok)throw new Error(r.status===401?'Strava needs reconnecting (check the activity permission was ticked)':'Strava said '+r.status);const j=await r.json();
-   for(const a of j){const sp=mapSport(a.sport_type||a.type||'');if(sp)acts.push({id:a.id,sport:sp,date:(a.start_date_local||a.start_date).slice(0,10),min:Math.round((a.moving_time||a.elapsed_time||0)/60),dist:a.distance||0,name:a.name})}
-   if(j.length<100)break}
-  acts.sort((a,b)=>a.date<b.date?1:-1);S.acts=acts;S.strava.lastSync=Date.now();save();if(!quiet)toast(`Synced ${acts.length} swim, bike and run sessions from Strava`)}
- catch(e){toast(e instanceof TypeError?'Could not reach Strava. Check your connection and try again.':'Strava sync failed: '+e.message)}
- ui.busy=false;render()}
-async function handleRedirect(){const q=new URLSearchParams(location.search),code=q.get('code'),er=q.get('error');if(!code&&!er)return;
- history.replaceState(null,'',location.pathname);ui.tab='settings';
- if(er){toast('Strava connection was cancelled');return}
- if(!/activity:read/.test(q.get('scope')||'')){toast('Strava connected without activity access. Connect again and leave the activity box ticked.');return}
- try{await tokenCall({grant_type:'authorization_code',code});toast('Strava connected');await sync(true)}catch(e){toast('Could not finish connecting to Strava: '+e.message)}}
+/* ---------- Garmin sync (reads the encrypted file the repository's sync job writes) ---------- */
+const appUrl=()=>location.origin+location.pathname;
+const b64=t=>Uint8Array.from(atob(t),c=>c.charCodeAt(0));
+async function openData(text,pass){const f=JSON.parse(text),km=await crypto.subtle.importKey('raw',new TextEncoder().encode(pass),'PBKDF2',false,['deriveKey']);
+ const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b64(f.salt),iterations:f.iter||250000,hash:'SHA-256'},km,{name:'AES-GCM',length:256},false,['decrypt']);
+ return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(f.iv)},key,b64(f.ct))))}
+async function sync(quiet,pass){pass=pass||S.garmin.pass;if(!pass||ui.busy)return false;ui.busy=true;render();let ok=false;
+ try{const r=await fetch('data/activities.enc?t='+Date.now(),{cache:'no-store'});
+  if(r.status===404)throw new Error('No Garmin data has been published yet. Run the "Garmin sync" job in your GitHub repository, wait a minute and try again.');
+  if(!r.ok)throw new Error('Could not load the Garmin data (error '+r.status+').');
+  let d;try{d=await openData(await r.text(),pass)}catch(e){throw new Error('That passphrase does not match the one saved in GitHub.')}
+  S.acts=(d.acts||[]).filter(a=>a&&a.sport&&a.date).sort((a,b)=>a.date<b.date?1:-1);S.garmin={pass,lastSync:Date.now(),updated:d.updated,checked:d.checked};save();ok=true;
+  if(!quiet)toast(`Loaded ${S.acts.length} Garmin sessions`)}
+ catch(e){if(!quiet||!(e instanceof TypeError))toast(e instanceof TypeError?'Could not load Garmin data. Check your connection and try again.':e.message)}
+ ui.busy=false;render();return ok}
+const fwhen=t=>t?new Date(t).toLocaleString(undefined,{weekday:'short',hour:'numeric',minute:'2-digit'}):'';
 
 /* ---------- views ---------- */
 function toast(t){ui.toast=t;render();clearTimeout(toast.h);toast.h=setTimeout(()=>{ui.toast=null;render()},5000)}
@@ -322,7 +316,7 @@ function pickCard(wk,why){const t=today(),cur=wk===mon(t),m=meta(),isRace=wk===m
  <button class="btn" data-a="build" data-wk="${wk}" ${sel.length||isRace?'':'disabled'}>Build ${sel.length} session${sel.length===1?'':'s'}</button></div>`}
 function sesCard(s,m){const st=status(s,m),a=m.by[s.id],open=ui.open===s.id,lab={done:'Done',missed:'Missed',today:'Today',todo:'',skip:'Skipped'}[st];
  let meta2=s.sport==='race'?'1.5 km · 40 km · 10 km':fmin(s.min)+(s.dist?' · about '+fkm(s.dist):'')+(s.hard?' · hard':'');
- if(a)meta2+=`<br>Strava: ${esc(a.name)}, ${fmin(a.min)}${a.dist?', '+fkm(a.dist):''}${a.date!==s.date?' (on '+DAYS[dow(a.date)]+')':''}`;
+ if(a)meta2+=`<br>Garmin: ${esc(a.name)}, ${fmin(a.min)}${a.dist?', '+fkm(a.dist):''}${a.date!==s.date?' (on '+DAYS[dow(a.date)]+')':''}`;
  return`<button class="ses" style="${col(s.sport)}" data-a="open" data-id="${s.id}"><div class="top"><div class="ti">${esc(s.title)}</div>${lab&&s.sport!=='race'?`<span class="st ${st}">${lab}</span>`:''}</div><div class="me">${meta2}</div>
  ${open?`<ol>${s.steps.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>${s.sport==='race'||a?'':`<div class="acts">${st==='done'?`<span class="btn sm ghost" data-a="mark" data-id="${s.id}" data-v="">Undo done</span>`:`<span class="btn sm" data-a="mark" data-id="${s.id}" data-v="done">Mark done</span>`}${st==='skip'?`<span class="btn sm ghost" data-a="mark" data-id="${s.id}" data-v="">Undo skip</span>`:st!=='done'?`<span class="btn sm ghost" data-a="mark" data-id="${s.id}" data-v="skip">Skip</span>`:''}</div>`}`:''}</button>`}
 function viewWeek(){const m=meta(),t=today(),cw=mon(t),wk=ui.wk=clamp2(ui.wk||cw,m.start,m.raceWk),k=diff(wk,m.start)/7,w=S.weeks[wk],ph=phase(k,m);
@@ -333,12 +327,12 @@ function viewWeek(){const m=meta(),t=today(),cw=mon(t),wk=ui.wk=clamp2(ui.wk||cw
  const picking=ui.pick&&ui.pick.wk===wk&&ui.pick.force;
  if((!w||picking)&&wk>=cw){const o=outline(k),tot=SPORTS.reduce((x,s)=>x+o[s],0);
   h+=pickCard(wk,wk===cw?(w?'Change this week\'s days':'Which days can you train this week?'):'Which days can you train?');
-  if(!w&&ph!=='race')h+=`<div class="card"><h3>Planned for this week</h3><p>About ${fmin(r5(tot))}: ${SPORTS.filter(s=>o[s]).map(s=>`${NAME[s].toLowerCase()} ${fmin(r5(o[s]))}`).join(', ')}${gymCount(ph,recovery(k,m))?', plus '+gymCount(ph,recovery(k,m))+' gym':''}.</p><p class="mute small" style="margin-top:4px">Exact sessions are built when you pick your days, using your latest Strava activity.</p></div>`}
+  if(!w&&ph!=='race')h+=`<div class="card"><h3>Planned for this week</h3><p>About ${fmin(r5(tot))}: ${SPORTS.filter(s=>o[s]).map(s=>`${NAME[s].toLowerCase()} ${fmin(r5(o[s]))}`).join(', ')}${gymCount(ph,recovery(k,m))?', plus '+gymCount(ph,recovery(k,m))+' gym':''}.</p><p class="mute small" style="margin-top:4px">Exact sessions are built when you pick your days, using your latest Garmin activity.</p></div>`}
  if(!w&&wk<cw)h+=`<div class="card"><p class="mute">No days were picked for this week.</p></div>`;
  if(w&&!picking){const mt=matchWeek(wk);
   for(const n of w.notes||[])h+=`<div class="note" style="${col(n.sp)}">${esc(n.t)}</div>`;
   for(let d=0;d<7;d++){const date=add(wk,d),ss=w.sessions.filter(s=>s.day===d),ex=mt.extras.filter(a=>a.date===date);
-   h+=`<div class="day ${date===t?'now':''}"><div class="d">${DAYS[d]} ${D(date).getDate()}${date===t?' · today':''}</div>${ss.map(s=>sesCard(s,mt)).join('')||(ex.length?'':'<div class="rest">Rest</div>')}${ex.map(a=>`<div class="extra">Extra on Strava: ${esc(a.name)}, ${NAME[a.sport].toLowerCase()} ${fmin(a.min)}</div>`).join('')}</div>`}
+   h+=`<div class="day ${date===t?'now':''}"><div class="d">${DAYS[d]} ${D(date).getDate()}${date===t?' · today':''}</div>${ss.map(s=>sesCard(s,mt)).join('')||(ex.length?'':'<div class="rest">Rest</div>')}${ex.map(a=>`<div class="extra">Extra from Garmin: ${esc(a.name)}, ${NAME[a.sport].toLowerCase()} ${fmin(a.min)}</div>`).join('')}</div>`}
   if(wk>=cw)h+=`<button class="btn ghost" data-a="repick" data-wk="${wk}">Change days for ${wk===cw?'the rest of this week':'this week'}</button>`}
  return h+'</div>'}
 const clamp2=(x,a,b)=>x<a?a:x>b?b:x;
@@ -346,13 +340,13 @@ function viewPlan(){const m=meta(),cw=mon(today());let max=1;const rows=[];
  for(let k=0;k<m.total;k++){const wk=add(m.start,k*7),w=S.weeks[wk];let v;
   if(w){v={};SPORTS.forEach(s=>v[s]=w.sessions.filter(x=>x.sport===s).reduce((a,x)=>a+x.min,0))}else v=outline(k);
   const tot=SPORTS.reduce((a,s)=>a+v[s],0);max=Math.max(max,tot);rows.push({k,wk,v,tot,ph:phase(k,m),rec:recovery(k,m)})}
- let h=header()+'<div class="wrap"><div class="card"><h3>Your plan, week by week</h3><p class="mute small">Bars show planned swim, bike and run time. Future weeks firm up when you pick days and as Strava data comes in.</p>',last='';
+ let h=header()+'<div class="wrap"><div class="card"><h3>Your plan, week by week</h3><p class="mute small">Bars show planned swim, bike and run time. Future weeks firm up when you pick days and as Garmin data comes in.</p>',last='';
  for(const r of rows){if(r.ph!==last){h+=`<div class="ph">${PH[r.ph]}</div>`;last=r.ph}
   h+=`<button class="wk ${r.wk===cw?'cur':''}" data-a="goto" data-wk="${r.wk}"><div class="n"><b>Wk ${r.k+1}</b><span class="mute">${fdate(r.wk)}</span></div><div class="bar">${r.ph==='race'&&!r.tot?'':SPORTS.map(s=>`<i style="width:${r.v[s]/max*100}%;background:var(--${s})"></i>`).join('')}</div><div class="h">${r.rec?'<span class="mute">rec </span>':''}${fmin(r5(r.tot))}</div></button>`}
  return h+'</div></div>'}
 function viewProgress(){const p=paces(),m=meta(),cw=mon(today()),since=add(today(),-42);let h=header()+'<div class="wrap">';
- if(!S.strava.refresh)h+=`<div class="card"><h2>Connect Strava to track progress</h2><p class="mute small" style="margin-top:4px">Your Garmin sessions arrive through Strava. Until then, mark sessions done by hand on the Week tab.</p><button class="btn" data-a="tab" data-v="settings">Set up Strava</button></div>`;
- else h+=`<div class="card row"><div class="sp"><b>Strava connected</b><div class="mute small">${S.strava.lastSync?'Last synced '+new Date(S.strava.lastSync).toLocaleString(undefined,{weekday:'short',hour:'numeric',minute:'2-digit'}):'Not synced yet'}</div></div><button class="btn sm" data-a="sync" ${ui.busy?'disabled':''}>${ui.busy?'Syncing':'Sync now'}</button></div>`;
+ if(!S.garmin.pass)h+=`<div class="card"><h2>Connect Garmin to track progress</h2><p class="mute small" style="margin-top:4px">Sessions from your watch tick themselves off once Garmin is connected. Until then, mark sessions done by hand on the Week tab.</p><button class="btn" data-a="tab" data-v="settings">Set up Garmin</button></div>`;
+ else h+=`<div class="card row"><div class="sp"><b>Garmin connected</b><div class="mute small">${S.garmin.checked?'Garmin last checked '+fwhen(S.garmin.checked):'Not synced yet'}</div></div><button class="btn sm" data-a="sync" ${ui.busy?'disabled':''}>${ui.busy?'Syncing':'Refresh'}</button></div>`;
  h+='<div class="card"><h3>Race distance readiness</h3><p class="mute small">Your longest single session in the last 6 weeks against race distance.</p>';
  for(const sp of SPORTS){const best=Math.max(0,...S.acts.filter(a=>a.sport===sp&&a.date>=since).map(a=>a.dist));const pc=clamp(best/RACE[sp]*100,0,100);
   h+=`<div style="margin-top:10px;${col(sp)}"><div class="row small"><b>${NAME[sp]}</b><span class="sp"></span><span>${best?fkm(best):'No data yet'} of ${fkm(RACE[sp])}</span></div><div class="meter"><i style="width:${pc}%"></i></div></div>`}
@@ -360,10 +354,10 @@ function viewProgress(){const p=paces(),m=meta(),cw=mon(today()),since=add(today
   `<div style="${col('swim')}"><b>${p.swim?fpace(p.swim):'--'}</b><span>swim /100 m</span></div><div style="${col('bike')}"><b>${p.bike?p.bike.toFixed(1):'--'}</b><span>bike km/h</span></div><div style="${col('run')}"><b>${p.run?fpace(p.run):'--'}</b><span>run /km</span></div></div>`;
  const c=current(p),g=goalLegs(p);
  if(c){const tot=c.swim+c.bike+c.run+TRANS;h+=`<p style="margin-top:12px"><b>Projected finish: about ${fhm(tot)}</b></p><p class="mute small">Swim ${fhm(c.swim)}, bike ${fhm(c.bike)}, run ${fhm(c.run)}, plus about 6 min in transition. A rough estimate from your typical recent training paces, so race day is usually quicker.</p>`}
- else h+='<p class="mute small" style="margin-top:10px">A projected finish time appears once Strava has recent swims, rides and runs with distance.</p>';
+ else h+='<p class="mute small" style="margin-top:10px">A projected finish time appears once Garmin has recent swims, rides and runs with distance.</p>';
  if(g){const G={swim:g.swim/15,bike:40/(g.bike/3600),run:g.run/10},row=(sp,tgt,cur,gap)=>`<div style="margin-top:10px;${col(sp)}" class="note"><div class="row"><b>${NAME[sp]} ${fhm(g[sp])}</b><span class="sp"></span><span>${tgt}</span></div><div class="mute small">${cur}${gap}</div></div>`;
   const gp=sp=>{if(!c)return'';const d=Math.round((c[sp]/g[sp]-1)*100);return', which projects to '+fhm(c[sp])+(d<=0?' · already there':' · '+d+'% to find')};
-  h+=`</div><div class="card"><h3>Goal: ${fhm(S.cfg.goal*60)}</h3><p class="mute small">${g.from==='paces'?'Split across the three legs in proportion to your current Strava paces, so each leg needs the same improvement.':'Split using typical proportions for this distance. It will rebalance to suit you once Strava has swims, rides and runs.'} Includes about 6 min of transitions.</p>`+
+  h+=`</div><div class="card"><h3>Goal: ${fhm(S.cfg.goal*60)}</h3><p class="mute small">${g.from==='paces'?'Split across the three legs in proportion to your current Garmin paces, so each leg needs the same improvement.':'Split using typical proportions for this distance. It will rebalance to suit you once Garmin has swims, rides and runs.'} Includes about 6 min of transitions.</p>`+
    row('swim',fpace(G.swim)+' /100 m',p.swim?'Training pace '+fpace(p.swim)+' /100 m':'No swim data yet',gp('swim'))+
    row('bike',G.bike.toFixed(1)+' km/h',p.bike?'Training speed '+p.bike.toFixed(1)+' km/h':'No ride data yet',gp('bike'))+
    row('run',fpace(G.run)+' /km',p.run?'Training pace '+fpace(p.run)+' /km':'No run data yet',gp('run'));
@@ -375,19 +369,20 @@ function viewProgress(){const p=paces(),m=meta(),cw=mon(today()),since=add(today
    return`<div style="margin-top:6px;${col(sp)}"><div class="row small"><span>${NAME[sp]}</span><span class="sp"></span><span>${fmin(l[sp].act)} of ${fmin(full)}</span></div><div class="meter"><i style="width:${full?clamp(l[sp].act/full*100,0,100):100}%"></i></div></div>`}).join('')+(()=>{const g=S.weeks[wk].sessions.filter(x=>x.role==='gym');if(!g.length)return'';const mt=matchWeek(wk),dn=g.filter(x=>status(x,mt)==='done').length;
    return`<div style="margin-top:6px;${col('strength')}"><div class="row small"><span>Gym</span><span class="sp"></span><span>${dn} of ${g.length} sessions</span></div><div class="meter"><i style="width:${dn/g.length*100}%"></i></div></div>`})()}
  if(!any)h+='<p class="mute small">Nothing yet. This fills in as you complete weeks.</p>';
- h+='</div><div class="card"><h3>How the plan adapts</h3><p class="small">Each time a week is built, the app compares the last two weeks of planned time with what Strava shows for each sport. Under 80% and that sport is held back so you rebuild safely. Over 120% and it is nudged up. Pace targets inside sessions come from your recent Strava paces.</p></div>';
+ h+='</div><div class="card"><h3>How the plan adapts</h3><p class="small">Each time a week is built, the app compares the last two weeks of planned time with what Garmin shows for each sport. Under 80% and that sport is held back so you rebuild safely. Over 120% and it is nudged up. Pace targets inside sessions come from your recent Garmin paces.</p></div>';
  return h+'</div>'}
-function viewSettings(){const st=S.strava,c=S.cfg;ui.form=ui.form||{name:c.name,date:c.date,goal:c.goal||0,days:c.days,gym:c.gym||0,levels:{...c.levels}};
- const ns=add(today(),(6-dow(today())+7)%7||7).replace(/-/g,''),cal='https://calendar.google.com/calendar/render?action=TEMPLATE&text='+encodeURIComponent('Tri & Stop Me: pick next week\'s training days')+`&dates=${ns}T170000/${ns}T171500&recur=`+encodeURIComponent('RRULE:FREQ=WEEKLY;BYDAY=SU')+'&details='+encodeURIComponent(redirectUri());
- let h=header()+'<div class="wrap"><div class="card"><h3>Strava</h3>';
- if(st.refresh)h+=`<p><b>Connected${st.athlete?' as '+esc(st.athlete):''}.</b></p><p class="mute small">Swims, rides and runs sync when you open the app.</p><div class="row" style="margin-top:10px"><button class="btn sm" data-a="sync" ${ui.busy?'disabled':''}>${ui.busy?'Syncing':'Sync now'}</button><button class="btn sm ghost" data-a="disconnect">Disconnect</button></div>`;
- else h+=`<p class="small">One-off setup, about 5 minutes. The app only reads your activities.</p><ol class="steps">
-  <li>In Garmin Connect, link Strava (More, Settings, Connected Apps) so watch sessions flow through automatically.</li>
-  <li>Open <a href="https://www.strava.com/settings/api" target="_blank" rel="noopener">strava.com/settings/api</a> and create an app. Any name works. For Website and Authorization Callback Domain enter <code>${esc(location.host||'your site address')}</code></li>
-  <li>Copy the Client ID and Client Secret from that page into the boxes below. They stay on this phone.</li></ol>
-  <label>Client ID<input type="text" id="s-id" inputmode="numeric" value="${esc(st.clientId||'')}" autocomplete="off"></label>
-  <label>Client Secret<input type="password" id="s-secret" value="${esc(st.clientSecret||'')}" autocomplete="off"></label>
-  <button class="btn" data-a="connect">Connect Strava</button>`;
+function viewSettings(){const g=S.garmin,c=S.cfg;ui.form=ui.form||{name:c.name,date:c.date,goal:c.goal||0,days:c.days,gym:c.gym||0,levels:{...c.levels}};
+ const ns=add(today(),(6-dow(today())+7)%7||7).replace(/-/g,''),cal='https://calendar.google.com/calendar/render?action=TEMPLATE&text='+encodeURIComponent('Tri & Stop Me: pick next week\'s training days')+`&dates=${ns}T170000/${ns}T171500&recur=`+encodeURIComponent('RRULE:FREQ=WEEKLY;BYDAY=SU')+'&details='+encodeURIComponent(appUrl());
+ let h=header()+'<div class="wrap"><div class="card"><h3>Garmin</h3>';
+ if(g.pass)h+=`<p><b>Connected.</b></p><p class="mute small">A job in your GitHub repository checks Garmin about once an hour, so a new session can take up to an hour or so to appear here.${g.checked?' Garmin last checked '+fwhen(g.checked)+'.':''}</p><div class="row" style="margin-top:10px"><button class="btn sm" data-a="sync" ${ui.busy?'disabled':''}>${ui.busy?'Syncing':'Refresh'}</button><button class="btn sm ghost" data-a="disconnect">Disconnect</button></div>`;
+ else h+=`<p class="small">One-off setup, about 5 minutes on a computer. The app only reads your sessions.</p><ol class="steps">
+  <li>Sign in at <a href="https://connect.garmin.com/app/settings/personalApiToken" target="_blank" rel="noopener">Garmin Connect, Personal API token</a>. Create a key valid for one year and copy it straight away, as Garmin shows it only once.</li>
+  <li>Make up a passphrase, such as four random words.</li>
+  <li>In your GitHub repository open Settings, Secrets and variables, Actions, and add two repository secrets: <code>GARMIN_API_KEY</code> (the Garmin key) and <code>SYNC_PASSPHRASE</code> (your passphrase).</li>
+  <li>In the repository's Actions tab choose "Garmin sync" and press "Run workflow". Wait about a minute.</li>
+  <li>Type the same passphrase below. It stays on this phone and unlocks your session data.</li></ol>
+  <label>Passphrase<input type="password" id="s-pass" autocomplete="off"></label>
+  <button class="btn" data-a="connect" ${ui.busy?'disabled':''}>${ui.busy?'Checking':'Connect Garmin'}</button>`;
  h+=`</div><div class="card"><h3>Sunday reminder</h3><p class="small">The app asks for next week's days when you open it on a Sunday. Add a repeating calendar nudge so you remember to open it.</p><a class="btn ghost" style="display:block;text-align:center;text-decoration:none" href="${cal}" target="_blank" rel="noopener">Add weekly reminder to Google Calendar</a></div>
  <div class="card"><h3>Race and fitness</h3><p class="mute small">Changing these rebuilds this week (from today) and every week after.</p>${formHtml(ui.form,false)}</div>
  <div class="card"><h3>Start over</h3><button class="btn ghost" data-a="reset">${ui.confirmReset?'Tap again to erase everything':'Erase plan and data on this phone'}</button></div></div>`;
@@ -401,7 +396,7 @@ function sizeHead(){const hd=$('.head');if(!hd)return;let sp=$('.headspace');if(
  const c=document.body.classList,was=c.contains('compact');c.remove('compact');hd.style.transition='none';sp.style.height=hd.offsetHeight+'px';if(was)c.add('compact');hd.offsetHeight;hd.style.transition=''}
 addEventListener('scroll',()=>{const c=document.body.classList,y=scrollY;if(y>70)c.add('compact');else if(y<24)c.remove('compact')},{passive:true});
 addEventListener('resize',sizeHead);
-function readForm(){const f=ui.form;if(!f)return;const n=$('#f-name'),d=$('#f-date');if(n)f.name=n.value.trim();if(d)f.date=d.value;const gg=$('#f-goal');if(gg)f.goal=+gg.value;const i=$('#s-id'),s=$('#s-secret');if(i)S.strava.clientId=i.value.trim();if(s)S.strava.clientSecret=s.value.trim()}
+function readForm(){const f=ui.form;if(!f)return;const n=$('#f-name'),d=$('#f-date');if(n)f.name=n.value.trim();if(d)f.date=d.value;const gg=$('#f-goal');if(gg)f.goal=+gg.value;const sp=$('#s-pass');if(sp)ui.passDraft=sp.value.trim()}
 
 /* ---------- actions ---------- */
 document.addEventListener('click',e=>{const el=e.target.closest('[data-a]');if(!el)return;const a=el.dataset.a,v=el.dataset.v;readForm();if(a!=='reset')ui.confirmReset=false;
@@ -419,16 +414,15 @@ document.addEventListener('click',e=>{const el=e.target.closest('[data-a]');if(!
  else if(a==='open')ui.open=ui.open===el.dataset.id?null:el.dataset.id;
  else if(a==='mark'){e.stopPropagation();v?S.marks[el.dataset.id]=v:delete S.marks[el.dataset.id];save()}
  else if(a==='sync')return void sync();
- else if(a==='connect'){const st=S.strava;save();if(!st.clientId||!st.clientSecret)return toast('Paste your Strava Client ID and Client Secret first');
-  location.href='https://www.strava.com/oauth/authorize?client_id='+encodeURIComponent(st.clientId)+'&redirect_uri='+encodeURIComponent(redirectUri())+'&response_type=code&approval_prompt=auto&scope=read,activity:read_all';return}
- else if(a==='disconnect'){S.strava={clientId:S.strava.clientId,clientSecret:S.strava.clientSecret};S.acts=[];save()}
+ else if(a==='connect'){if(!ui.passDraft)return toast('Type your passphrase first');sync(false,ui.passDraft).then(ok=>{if(ok)ui.passDraft=''});return}
+ else if(a==='disconnect'){S.garmin={};S.acts=[];save()}
  else if(a==='reset'){if(!ui.confirmReset)ui.confirmReset=true;else{S=fresh();save();ui={tab:'week',wk:null,open:null,pick:null,form:null,toast:null,busy:false}}}
  render()});
-document.addEventListener('input',e=>{if(e.target.id&&/^[fs]-/.test(e.target.id)){readForm();if(e.target.id[0]==='s')save()}});
+document.addEventListener('input',e=>{if(e.target.id&&/^[fs]-/.test(e.target.id))readForm()});
 
 /* ---------- start ---------- */
-(async()=>{render();await handleRedirect();render();
- if(S.cfg&&S.strava.refresh&&(!S.strava.lastSync||Date.now()-S.strava.lastSync>18e5))sync(true);
+(async()=>{render();
+ if(S.cfg&&S.garmin.pass&&(!S.garmin.lastSync||Date.now()-S.garmin.lastSync>6e5))sync(true);
  try{if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}})();
 </script>
 </body>
